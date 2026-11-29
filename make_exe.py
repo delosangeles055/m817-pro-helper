@@ -74,6 +74,61 @@ def set_version_info(path, strings):
         raise OSError(ctypes.get_last_error(), "EndUpdateResource failed")
 
 
+def _res_entries(path, rtype):
+    """(name, lang) of every resource of one type; name is an int id or a string."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.LoadLibraryExW.restype = ctypes.c_void_p
+    k32.LoadLibraryExW.argtypes = (wt.LPCWSTR, wt.HANDLE, wt.DWORD)
+    NAMECB = ctypes.WINFUNCTYPE(wt.BOOL, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    LANGCB = ctypes.WINFUNCTYPE(wt.BOOL, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wt.WORD, ctypes.c_void_p)
+    k32.EnumResourceNamesW.argtypes = (ctypes.c_void_p, ctypes.c_void_p, NAMECB, ctypes.c_void_p)
+    k32.EnumResourceLanguagesW.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, LANGCB, ctypes.c_void_p)
+    k32.FreeLibrary.argtypes = (ctypes.c_void_p,)
+    names, out = [], []
+    ncb = NAMECB(lambda h, t, n, p: names.append(n if n < 0x10000 else ctypes.wstring_at(n)) or True)
+    h = k32.LoadLibraryExW(path, None, 0x2)
+    k32.EnumResourceNamesW(h, ctypes.c_void_p(rtype), ncb, None)
+    for n in names:
+        langs = []
+        lcb = LANGCB(lambda h_, t, n_, lang, p: langs.append(lang) or True)
+        k32.EnumResourceLanguagesW(h, ctypes.c_void_p(rtype),
+                                   ctypes.c_void_p(n) if isinstance(n, int) else ctypes.c_wchar_p(n), lcb, None)
+        out += [(n, l) for l in langs]
+    k32.FreeLibrary(h)
+    return out
+
+
+def set_icon(path, ico_path):
+    """Replace the exe's icons (Python's) with the ones in an .ico file."""
+    data = open(ico_path, "rb").read()
+    _, _, count = struct.unpack_from("<HHH", data, 0)
+    entries = [struct.unpack_from("<BBBBHHII", data, 6 + 16 * i) for i in range(count)]
+    old_groups, old_icons = _res_entries(path, 14), _res_entries(path, 3)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.BeginUpdateResourceW.restype = ctypes.c_void_p
+    k32.BeginUpdateResourceW.argtypes = (wt.LPCWSTR, wt.BOOL)
+    k32.UpdateResourceW.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, wt.WORD, ctypes.c_void_p, wt.DWORD)
+    k32.EndUpdateResourceW.argtypes = (ctypes.c_void_p, wt.BOOL)
+    h = k32.BeginUpdateResourceW(path, False)
+    if not h:
+        raise OSError(ctypes.get_last_error(), "BeginUpdateResource failed")
+    name = lambda n: ctypes.c_void_p(n) if isinstance(n, int) else ctypes.c_wchar_p(n)
+    for rtype, items in ((14, old_groups), (3, old_icons)):
+        for n, lang in items:
+            k32.UpdateResourceW(h, ctypes.c_void_p(rtype), name(n), lang, None, 0)
+    group = struct.pack("<HHH", 0, 1, count)
+    for i, (w, hgt, cc, _r, planes, bpp, size, off) in enumerate(entries, start=1):
+        blob = ctypes.create_string_buffer(data[off:off + size], size)
+        if not k32.UpdateResourceW(h, ctypes.c_void_p(3), ctypes.c_void_p(i), 0x0409, blob, size):
+            raise OSError(ctypes.get_last_error(), "UpdateResource (icon) failed")
+        group += struct.pack("<BBBBHHIH", w, hgt, cc, 0, planes, bpp, size, i)
+    gbuf = ctypes.create_string_buffer(group, len(group))
+    if not k32.UpdateResourceW(h, ctypes.c_void_p(14), ctypes.c_void_p(1), 0x0409, gbuf, len(group)):
+        raise OSError(ctypes.get_last_error(), "UpdateResource (group) failed")
+    if not k32.EndUpdateResourceW(h, False):
+        raise OSError(ctypes.get_last_error(), "EndUpdateResource failed")
+
+
 def main():
     shutil.copy2(os.path.join(PYHOME, "pythonw.exe"), EXE)
     for d in DLLS:
@@ -86,6 +141,11 @@ def main():
                            "InternalName": NAME, "OriginalFilename": NAME + ".exe",
                            "ProductName": NAME, "ProductVersion": "1.0.0.0",
                            "LegalCopyright": "Python runtime (c) Python Software Foundation"})
+    sys.path.insert(0, HERE)
+    import ui
+    ico = os.path.join(HERE, "app.ico")
+    ui.write_ico(ico)
+    set_icon(EXE, ico)
     print("built", EXE)
 
 

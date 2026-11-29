@@ -11,12 +11,19 @@ The M817 PRO uses a CompX chip (USB vendor ID `3554`). Redragon's Windows softwa
 
 ## Features
 
+**The app:**
+- Dark theme with on/off switches.
+- **Live mouse preview:**
+  - **Top view:** the buttons light up as you press them.
+  - **Bottom view:** the DPI dot next to the sensor shows the active stage's colour.
+- Drawn in code, so it adds almost no memory (about 25 MB in total).
+
 **On the mouse** (saved in the mouse's own memory, so it keeps working on any PC):
-- DPI stages: up to 6 stages, each with its own LED colour, plus the active stage
+- DPI stages: up to 6 stages, each with its own DPI dot colour, plus the active stage
 - Polling rate: 125 to 8000 Hz
 - Lift-off distance: 1 mm or 2 mm
 - Debounce time, angle snapping, motion sync, ripple control
-- Lighting: on/off, colour, effect, brightness, speed
+- Lighting, under "Advanced": the M817 PRO itself has no RGB lights, only the DPI dot. These settings are kept for CompX mice that do have lighting.
 - Backup and restore of the mouse's settings memory. A backup is made automatically before the first save of each session.
 
 **On Windows:**
@@ -64,6 +71,7 @@ py -3 tests/test_encoding.py
 | `M817 PRO Helper.pyw` | The app (Tk GUI, button remapping, pointer settings) |
 | `compx.py` | CompX protocol: HID transport, settings memory map, DPI encoding |
 | `tray.py` | System-tray battery icon (Win32 via `ctypes`) |
+| `ui.py` | Dark theme, toggle switches, mouse preview, app icon (drawn in code) |
 | `make_exe.py` | Builds the renamed launcher exe |
 | `PROTOCOL.md` | What's known about the protocol and the settings memory layout |
 

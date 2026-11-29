@@ -36,6 +36,7 @@ import winreg
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compx  # noqa: E402
 from tray import Tray  # noqa: E402
+import ui  # noqa: E402
 
 BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup")
 
@@ -229,6 +230,8 @@ WM_MBUTTONDOWN, WM_MBUTTONUP = 0x0207, 0x0208
 WM_XBUTTONDOWN, WM_XBUTTONUP = 0x020B, 0x020C
 WM_QUIT = 0x0012
 LLMHF_INJECTED = 0x1 | 0x2
+PREVIEW_MSGS = {0x0201: ("left", True), 0x0202: ("left", False), 0x0204: ("right", True), 0x0205: ("right", False),
+                0x0207: ("middle", True), 0x0208: ("middle", False), 0x020B: ("x", True), 0x020C: ("x", False)}
 
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD)
@@ -252,6 +255,7 @@ class Remapper:
         self.last_error = None
         self._held = {}
         self._swallowed = set()
+        self.down, self.down_at = set(), {}
         self._q = queue.Queue()
         self._tid = None
         self._proc = HOOKPROC(self._hook)
@@ -270,6 +274,11 @@ class Remapper:
             pass
         user32.UnhookWindowsHookEx(hook)
 
+    def pressed_now(self, linger=0.18):
+        """Buttons held now, plus ones clicked in the last moment (so quick clicks still show)."""
+        now = time.monotonic()
+        return set(self.down) | {b for b, t in list(self.down_at.items()) if now - t < linger}
+
     def stop(self):
         if self._tid:
             user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
@@ -280,6 +289,16 @@ class Remapper:
             if code == 0:
                 info = MSLLHOOKSTRUCT.from_address(lparam)
                 if not (info.flags & LLMHF_INJECTED):
+                    phys = PREVIEW_MSGS.get(wparam)          # for the live preview only
+                    if phys:
+                        name, is_down = phys
+                        if name == "x":
+                            name = {1: "back", 2: "forward"}.get((info.mouseData >> 16) & 0xFFFF)
+                        if name:
+                            if is_down:
+                                self.down.add(name); self.down_at[name] = time.monotonic()
+                            else:
+                                self.down.discard(name)
                     btn = None
                     if wparam in (WM_MBUTTONDOWN, WM_MBUTTONUP):
                         btn, down = "middle", wparam == WM_MBUTTONDOWN
@@ -510,100 +529,158 @@ def save_backup(flash, tag="backup"):
 class OnboardTab:
     """Settings stored in the mouse's own memory."""
 
-    def __init__(self, root, parent):
+    def __init__(self, root, parent, remap):
         self.root = root
+        self.remap = remap
         self.flash = None
         self.backed_up = False
         self.busy = False
 
-        top = ttk.Frame(parent)
-        top.pack(fill="x")
-        self.read_btn = ttk.Button(top, text="Read from mouse", command=self.load)
-        self.read_btn.pack(side="left")
-        self.info = ttk.Label(top, text="", style="Muted.TLabel")
-        self.info.pack(side="left", padx=10)
+        row = ttk.Frame(parent)
+        row.pack(fill="x")
 
-        # DPI stages
-        df = ttk.LabelFrame(parent, text="DPI stages (the DPI button on the mouse cycles through these)", padding=10)
-        df.pack(fill="x", pady=(10, 0))
+        # Preview -----------------------------------------------------------
+        pv = tk.Frame(row, bg=ui.CARD, highlightthickness=1, highlightbackground=ui.BORDER)
+        pv.pack(side="left", fill="y")
+        self.preview = ui.MousePreview(pv)
+        self.preview.pack(padx=8, pady=(10, 0))
+        self.big = ttk.Label(pv, text="—", style="Big.TLabel")
+        self.big.pack()
+        self.stage_lbl = ttk.Label(pv, text="", style="CardMuted.TLabel")
+        self.stage_lbl.pack()
+        self.info = ttk.Label(pv, text="", style="CardMuted.TLabel")
+        self.info.pack(pady=(2, 10))
+
+        # DPI stages --------------------------------------------------------
+        right = ttk.Frame(row)
+        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
+        df = ui.card(right, "DPI STAGES", pady=0, fill="both", expand=True)
+        grid = ttk.Frame(df)
+        grid.pack(fill="x")
         self.active = tk.IntVar(value=0)
         self.count = tk.IntVar(value=6)
-        self.dpi_vars, self.swatches, self.colors = [], [], ["#000000"] * 6
-        ttk.Label(df, text="Active").grid(row=0, column=0, sticky="w")
-        ttk.Label(df, text="Colour").grid(row=0, column=1, padx=8)
-        ttk.Label(df, text="DPI").grid(row=0, column=2, sticky="w")
+        self.dpi_vars, self.swatches, self.colors, self.stage_rows = [], [], ["#000000"] * 6, []
         for i in range(6):
-            ttk.Radiobutton(df, text=f"Stage {i + 1}", value=i, variable=self.active).grid(row=i + 1, column=0, sticky="w")
-            sw = tk.Label(df, width=4, relief="solid", bd=1, cursor="hand2")
-            sw.grid(row=i + 1, column=1, padx=8, pady=2)
-            sw.bind("<Button-1>", lambda e, i=i: self.pick_stage_color(i))
+            rb = ttk.Radiobutton(grid, text=f"Stage {i + 1}", value=i, variable=self.active)
+            rb.grid(row=i, column=0, sticky="w", pady=3)
+            sw = ui.swatch(grid, "#000000", lambda i=i: self.pick_stage_color(i))
+            sw.grid(row=i, column=1, padx=10)
             self.swatches.append(sw)
             v = tk.StringVar()
-            ttk.Combobox(df, textvariable=v, values=DPI_CHOICES, width=8).grid(row=i + 1, column=2, sticky="w", pady=2)
+            cb = ttk.Combobox(grid, textvariable=v, values=DPI_CHOICES, width=8)
+            cb.grid(row=i, column=2, sticky="w", pady=3)
+            ttk.Label(grid, text="DPI", style="Muted.TLabel").grid(row=i, column=3, sticky="w", padx=(6, 0))
             self.dpi_vars.append(v)
-        ttk.Label(df, text="Stages in use").grid(row=1, column=3, sticky="e", padx=(30, 6))
-        ttk.Spinbox(df, from_=1, to=6, textvariable=self.count, width=4, state="readonly").grid(row=1, column=4, sticky="w")
-        ttk.Label(df, text=f"Any DPI from 50 to {compx.LINEAR_MAX_DPI} (steps of about 43), or exactly 16000 or 24000. "
-                           "Click a colour to change it.", style="Muted.TLabel", wraplength=300,
-                  justify="left").grid(row=2, column=3, rowspan=4, columnspan=2, sticky="nw", padx=(30, 0))
+            self.stage_rows.append((rb, sw, cb))
+            v.trace_add("write", lambda *a: self.update_preview())
+        sc = ttk.Frame(df)
+        sc.pack(fill="x", pady=(8, 0))
+        ttk.Label(sc, text="Stages in use").pack(side="left")
+        ttk.Spinbox(sc, from_=1, to=6, textvariable=self.count, width=4, state="readonly").pack(side="left", padx=8)
+        ttk.Label(df, text=f"Pick the active stage, click a dot to change the DPI light colour. Any DPI from 50 to "
+                           f"{compx.LINEAR_MAX_DPI}, or exactly 16000 or 24000.", style="Muted.TLabel",
+                  wraplength=330, justify="left").pack(anchor="w", pady=(8, 0))
+        self.active.trace_add("write", lambda *a: self.update_preview())
+        self.count.trace_add("write", lambda *a: self.update_preview())
 
-        # Performance
-        sf = ttk.LabelFrame(parent, text="Performance", padding=10)
-        sf.pack(fill="x", pady=(10, 0))
+        # Performance -------------------------------------------------------
+        sf = ui.card(parent, "PERFORMANCE")
+        g = ttk.Frame(sf)
+        g.pack(fill="x")
         self.poll = tk.StringVar()
         self.lod = tk.IntVar(value=1)
         self.angle = tk.BooleanVar()
         self.motion = tk.BooleanVar()
         self.ripple = tk.BooleanVar()
         self.debounce = tk.IntVar()
-        ttk.Label(sf, text="Polling rate (Hz)").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(sf, textvariable=self.poll, values=POLL_CHOICES, state="readonly", width=7).grid(row=0, column=1, sticky="w", padx=8)
-        ttk.Label(sf, text="Lift-off distance").grid(row=0, column=2, sticky="w", padx=(20, 0))
-        lf = ttk.Frame(sf); lf.grid(row=0, column=3, sticky="w", padx=8)
+        ttk.Label(g, text="Polling rate").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(g, textvariable=self.poll, values=POLL_CHOICES, state="readonly", width=7).grid(
+            row=0, column=1, sticky="w", padx=(8, 4))
+        ttk.Label(g, text="Hz", style="Muted.TLabel").grid(row=0, column=2, sticky="w")
+        ttk.Label(g, text="Lift-off").grid(row=0, column=3, sticky="w", padx=(28, 0))
+        lf = ttk.Frame(g); lf.grid(row=0, column=4, sticky="w", padx=8)
         ttk.Radiobutton(lf, text="1 mm", value=1, variable=self.lod).pack(side="left")
-        ttk.Radiobutton(lf, text="2 mm", value=2, variable=self.lod).pack(side="left", padx=6)
-        ttk.Label(sf, text="Debounce (ms)").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        ttk.Spinbox(sf, from_=0, to=30, textvariable=self.debounce, width=5).grid(row=1, column=1, sticky="w", padx=8, pady=(6, 0))
-        cf = ttk.Frame(sf); cf.grid(row=1, column=2, columnspan=2, sticky="w", padx=(20, 0), pady=(6, 0))
-        ttk.Checkbutton(cf, text="Angle snapping", variable=self.angle).pack(side="left")
-        ttk.Checkbutton(cf, text="Motion sync", variable=self.motion).pack(side="left", padx=10)
-        ttk.Checkbutton(cf, text="Ripple control", variable=self.ripple).pack(side="left")
-        ttk.Label(sf, text="Polling above 1000 Hz may not work on every connection; if tracking gets weird, set it back.",
-                  style="Muted.TLabel").grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Radiobutton(lf, text="2 mm", value=2, variable=self.lod).pack(side="left", padx=10)
+        ttk.Label(g, text="Debounce").grid(row=0, column=5, sticky="w", padx=(28, 0))
+        ttk.Spinbox(g, from_=0, to=30, textvariable=self.debounce, width=4).grid(row=0, column=6, sticky="w", padx=(8, 4))
+        ttk.Label(g, text="ms", style="Muted.TLabel").grid(row=0, column=7, sticky="w")
+        tg = ttk.Frame(sf)
+        tg.pack(fill="x", pady=(12, 0))
+        ui.Toggle(tg, "Motion sync", self.motion).pack(side="left")
+        ui.Toggle(tg, "Angle snapping", self.angle).pack(side="left", padx=24)
+        ui.Toggle(tg, "Ripple control", self.ripple).pack(side="left")
+        ttk.Label(sf, text="Polling above 1000 Hz may not work on every connection. If tracking gets weird, set it back.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(10, 0))
 
-        # Lighting
-        lf2 = ttk.LabelFrame(parent, text="Lighting", padding=10)
-        lf2.pack(fill="x", pady=(10, 0))
+        # Advanced: lighting (the M817 PRO only has the DPI dot) -------------
         self.light_on = tk.BooleanVar()
         self.mode = tk.IntVar()
         self.bright = tk.IntVar()
         self.lspeed = tk.IntVar()
         self.light_color = "#000000"
-        ttk.Checkbutton(lf2, text="Lights on", variable=self.light_on).grid(row=0, column=0, sticky="w")
-        ttk.Label(lf2, text="Colour").grid(row=0, column=1, padx=(20, 6))
-        self.light_sw = tk.Label(lf2, width=4, relief="solid", bd=1, cursor="hand2")
-        self.light_sw.grid(row=0, column=2)
-        self.light_sw.bind("<Button-1>", lambda e: self.pick_light_color())
-        for col, (label, var, lo, hi) in enumerate((("Effect #", self.mode, 0, 10), ("Brightness", self.bright, 1, 10),
-                                                    ("Speed", self.lspeed, 1, 10))):
-            ttk.Label(lf2, text=label).grid(row=0, column=3 + col * 2, padx=(20, 6))
-            ttk.Spinbox(lf2, from_=lo, to=hi, textvariable=var, width=4).grid(row=0, column=4 + col * 2)
+        self.adv_btn = ttk.Button(parent, text="▸  Advanced: lighting", style="Link.TButton", command=self.toggle_adv)
+        self.adv_btn.pack(anchor="w", pady=(8, 0))
+        self.adv_holder = ttk.Frame(parent)
+        self.adv_holder.pack(fill="x")
+        self.adv = None
 
-        # Actions
+        # Actions -----------------------------------------------------------
         af = ttk.Frame(parent)
-        af.pack(fill="x", pady=(12, 0))
-        self.apply_btn = ttk.Button(af, text="Save to mouse", command=self.apply)
-        self.apply_btn.pack(side="left")
-        ttk.Button(af, text="Undo unsaved changes", command=lambda: self.flash and self.show(self.flash)).pack(side="left", padx=8)
-        ttk.Button(af, text="Back up now", command=self.backup_now).pack(side="left")
-        ttk.Button(af, text="Restore a backup…", command=self.restore).pack(side="left", padx=8)
-        self.msg = ttk.Label(parent, text="", wraplength=620, justify="left")
+        af.pack(fill="x", pady=(10, 0))
+        self.read_btn = ttk.Button(af, text="Read from mouse", command=self.load)
+        self.read_btn.pack(side="left")
+        ttk.Button(af, text="Undo changes", command=lambda: self.flash and self.show(self.flash)).pack(side="left", padx=6)
+        ttk.Button(af, text="Back up", command=self.backup_now).pack(side="left")
+        ttk.Button(af, text="Restore…", command=self.restore).pack(side="left", padx=6)
+        self.apply_btn = ttk.Button(af, text="Save to mouse", style="Accent.TButton", command=self.apply)
+        self.apply_btn.pack(side="right")
+        self.msg = ttk.Label(parent, text="", wraplength=700, justify="left")
         self.msg.pack(fill="x", pady=(8, 0))
+        self.update_preview()
         root.after(400, self.load)
+
+    def toggle_adv(self):
+        if self.adv:
+            self.adv.master.destroy()
+            self.adv = None
+            self.adv_btn.config(text="▸  Advanced: lighting")
+            return
+        self.adv_btn.config(text="▾  Advanced: lighting")
+        lf2 = ui.card(self.adv_holder, None, pady=(4, 0))
+        self.adv = lf2
+        r = ttk.Frame(lf2); r.pack(fill="x")
+        ui.Toggle(r, "Lights on", self.light_on).pack(side="left")
+        ttk.Label(r, text="Colour").pack(side="left", padx=(24, 8))
+        self.light_sw = ui.swatch(r, self.light_color, self.pick_light_color)
+        self.light_sw.pack(side="left")
+        for label, var, lo, hi in (("Effect #", self.mode, 0, 10), ("Brightness", self.bright, 1, 10),
+                                   ("Speed", self.lspeed, 1, 10)):
+            ttk.Label(r, text=label).pack(side="left", padx=(24, 8))
+            ttk.Spinbox(r, from_=lo, to=hi, textvariable=var, width=4).pack(side="left")
+        ttk.Label(lf2, text="The M817 PRO has no RGB lights (only the DPI dot), so these probably do nothing. "
+                            "They're kept for CompX mice that do have lighting.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
 
     # ---- helpers
     def say(self, text, ok=True):
-        self.msg.config(text=text, foreground="#1b5e20" if ok else "#b00020")
+        self.msg.config(text=text, foreground=ui.OK if ok else ui.ERR)
+
+    def update_preview(self):
+        try:
+            i, n = self.active.get(), self.count.get()
+        except tk.TclError:
+            return
+        for k, (rb, sw, cb) in enumerate(self.stage_rows):
+            state = ["!disabled"] if k < n else ["disabled"]
+            rb.state(state); cb.state(state)
+        self.preview.set_dot(self.colors[i] if self.flash else "#555555")
+        txt = self.dpi_vars[i].get().strip()
+        try:
+            txt = f"{int(txt.replace(',', '')):,}"
+        except ValueError:
+            pass
+        self.big.config(text=txt or "—")
+        self.stage_lbl.config(text=f"DPI · stage {i + 1} of {n}")
 
     def job(self, work, done, label):
         """Run mouse I/O off the UI thread."""
@@ -620,35 +697,34 @@ class OnboardTab:
                     try:
                         res = work(m)
                         flash = m.read_flash()
-                        link, batt = m.link, m.battery()
+                        link = m.link
                     finally:
                         m.close()
-                self.root.after(0, lambda: self._finish(done, res, flash, link, batt, None))
+                self.root.after(0, lambda: self._finish(done, res, flash, link, None))
             except Exception as e:
-                self.root.after(0, lambda e=e: self._finish(done, None, None, None, None, e))
+                self.root.after(0, lambda e=e: self._finish(done, None, None, None, e))
         threading.Thread(target=run, daemon=True).start()
 
-    def _finish(self, done, res, flash, link, batt, err):
+    def _finish(self, done, res, flash, link, err):
         self.busy = False
         self.read_btn.state(["!disabled"]); self.apply_btn.state(["!disabled"])
         if err:
             self.say(f"Couldn't talk to the mouse: {err}", ok=False)
             return
         self.show(flash)
-        b = f", battery {batt['percent']}%{' (charging)' if batt['charging'] else ''}" if batt else ""
-        self.info.config(text=f"Connected via {link}{b}")
+        self.info.config(text=f"Read {time.strftime('%H:%M')} via {link}")
         self.say(done(res) if callable(done) else done)
 
     def show(self, flash):
         self.flash = flash
         s = compx.decode(flash)
-        self.count.set(max(1, min(6, s["stages"])))
-        self.active.set(min(s["active_stage"], 5))
         for i in range(6):
             d = s["dpi"][i]
-            self.dpi_vars[i].set(str(d) if d else f"raw {s['dpi_raw'][i]}")
             self.colors[i] = s["stage_colors"][i]
-            self.swatches[i].config(bg=self.colors[i])
+            self.swatches[i].set(self.colors[i])
+            self.dpi_vars[i].set(str(d) if d else f"raw {s['dpi_raw'][i]}")
+        self.count.set(max(1, min(6, s["stages"])))
+        self.active.set(min(s["active_stage"], 5))
         self.poll.set(str(s["polling_hz"] or 1000))
         self.lod.set(s["lod_mm"])
         self.debounce.set(s["debounce"])
@@ -656,19 +732,23 @@ class OnboardTab:
         self.light_on.set(bool(s["light_enable"]))
         L = s["light"]
         self.mode.set(L["mode"]); self.bright.set(L["brightness"]); self.lspeed.set(L["speed"])
-        self.light_color = L["color"]; self.light_sw.config(bg=self.light_color)
+        self.light_color = L["color"]
+        if self.adv:
+            self.light_sw.set(self.light_color)
+        self.update_preview()
         if s["bad_checksums"]:
             self.say("Note: some stored fields have bad checksums: " + ", ".join(s["bad_checksums"]), ok=False)
 
     def pick_stage_color(self, i):
         c = colorchooser.askcolor(self.colors[i], parent=self.root, title=f"Stage {i + 1} colour")[1]
         if c:
-            self.colors[i] = c.upper(); self.swatches[i].config(bg=c)
+            self.colors[i] = c.upper(); self.swatches[i].set(c)
+            self.update_preview()
 
     def pick_light_color(self):
         c = colorchooser.askcolor(self.light_color, parent=self.root, title="Lighting colour")[1]
         if c:
-            self.light_color = c.upper(); self.light_sw.config(bg=c)
+            self.light_color = c.upper(); self.light_sw.set(c)
 
     @staticmethod
     def rgb(hexstr):
@@ -756,103 +836,101 @@ class App:
         self.cfg = load_cfg()
         self.remap = Remapper()
         root.title(APP_NAME)
-        root.minsize(640, 0)
+        root.minsize(780, 0)
+        ui.apply_theme(root)
         try:
-            root.iconbitmap(default="")
-        except tk.TclError:
+            root.iconbitmap(default=ui.ensure_icon())
+        except (tk.TclError, OSError):
             pass
-        style = ttk.Style()
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        style.configure("Bad.TEntry", foreground="#b00020")
-        style.configure("Head.TLabel", font=("Segoe UI Semibold", 13))
-        style.configure("Muted.TLabel", foreground="#555")
 
-        outer = ttk.Frame(root, padding=14)
+        outer = ttk.Frame(root, padding=(18, 14, 18, 14))
         outer.pack(fill="both", expand=True)
 
         top = ttk.Frame(outer)
         top.pack(fill="x")
-        ttk.Label(top, text="M817 PRO Helper", style="Head.TLabel").pack(side="left")
-        self.status = ttk.Label(top, text="Checking mouse…", style="Muted.TLabel")
-        self.status.pack(side="right")
+        self.logo = ui.icon_photo(root, 28)
+        ttk.Label(top, image=self.logo).pack(side="left")
+        ttk.Label(top, text="M817 PRO Helper", style="Head.TLabel").pack(side="left", padx=(10, 0))
+        self.batt = ttk.Label(top, text="", foreground=ui.MUTED)
+        self.batt.pack(side="right")
+        self.status = ttk.Label(top, text="Checking mouse…", foreground=ui.MUTED)
+        self.status.pack(side="right", padx=(0, 18))
+        self.status_dot = tk.Canvas(top, width=10, height=10, bg=ui.BG, highlightthickness=0)
+        self.status_dot.pack(side="right", padx=(0, 6))
+        self.status_dot.create_oval(1, 1, 9, 9, fill=ui.MUTED, outline="", tags="d")
 
         nb = ttk.Notebook(outer)
-        nb.pack(fill="both", expand=True, pady=(12, 0))
-        tab_btn = ttk.Frame(nb, padding=8)
-        tab_ptr = ttk.Frame(nb, padding=8)
-        tab_mouse = ttk.Frame(nb, padding=8)
+        nb.pack(fill="both", expand=True, pady=(14, 0))
+        tab_mouse = ttk.Frame(nb, padding=(0, 12, 0, 0))
+        tab_btn = ttk.Frame(nb, padding=(0, 12, 0, 0))
+        tab_ptr = ttk.Frame(nb, padding=(0, 12, 0, 0))
         nb.add(tab_mouse, text="On the mouse")
         nb.add(tab_btn, text="Buttons")
         nb.add(tab_ptr, text="Pointer")
-        self.onboard = OnboardTab(root, tab_mouse)
+        self.onboard = OnboardTab(root, tab_mouse, self.remap)
 
         # Buttons ---------------------------------------------------------
-        bf = ttk.LabelFrame(tab_btn, text="Button remapping (Windows side)", padding=10)
-        bf.pack(fill="x")
+        bf = ui.card(tab_btn, "BUTTON REMAPPING (WINDOWS SIDE)", pady=0)
         self.enabled = tk.BooleanVar(value=self.cfg.get("enabled", True))
-        ttk.Checkbutton(bf, text="Remapping on", variable=self.enabled,
-                        command=self._apply_enabled).grid(row=0, column=0, sticky="w", columnspan=4)
+        ui.Toggle(bf, "Remapping on", self.enabled, command=self._apply_enabled).pack(anchor="w")
+        g = ttk.Frame(bf)
+        g.pack(fill="x", pady=(10, 0))
         self.rows = {}
         mapping = {**DEFAULT_MAP, **self.cfg.get("mapping", {})}
-        for r, btn in enumerate(("middle", "back", "forward"), start=1):
-            ttk.Label(bf, text=BUTTON_NAMES[btn]).grid(row=r, column=0, sticky="w", padx=(0, 10), pady=4)
+        for r, btn in enumerate(("middle", "back", "forward")):
+            ttk.Label(g, text=BUTTON_NAMES[btn]).grid(row=r, column=0, sticky="w", padx=(0, 12), pady=4)
             var = tk.StringVar(value=mapping[btn])
-            preset = ttk.Combobox(bf, state="readonly", width=24, values=[p[0] for p in PRESETS])
+            preset = ttk.Combobox(g, state="readonly", width=24, values=[p[0] for p in PRESETS])
             preset.grid(row=r, column=1, sticky="w", pady=4)
-            entry = ttk.Entry(bf, textvariable=var, width=34)
+            entry = ttk.Entry(g, textvariable=var, width=34)
             entry.grid(row=r, column=2, sticky="we", padx=8, pady=4)
-            ttk.Button(bf, text="Test", width=6,
-                       command=lambda b=btn: self._test(b)).grid(row=r, column=3, pady=4)
+            ttk.Button(g, text="Test", command=lambda b=btn: self._test(b)).grid(row=r, column=3, pady=4)
             preset.bind("<<ComboboxSelected>>", lambda e, b=btn: self._preset_chosen(b))
             var.trace_add("write", lambda *a, b=btn: self._action_changed(b))
             self.rows[btn] = (var, preset, entry)
             self._sync_preset(btn)
-        bf.columnconfigure(2, weight=1)
-        ttk.Label(bf, text=HELP, wraplength=600, style="Muted.TLabel",
-                  justify="left").grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        self.msg = ttk.Label(bf, text="", foreground="#b00020", wraplength=600)
-        self.msg.grid(row=5, column=0, columnspan=4, sticky="w")
+        g.columnconfigure(2, weight=1)
+        ttk.Label(bf, text=HELP, wraplength=700, style="Muted.TLabel", justify="left").pack(anchor="w", pady=(8, 0))
+        self.msg = ttk.Label(bf, text="", foreground=ui.ERR, wraplength=700)
+        self.msg.pack(anchor="w")
         self.last = ttk.Label(bf, text="Last button pressed: —", style="Muted.TLabel")
-        self.last.grid(row=6, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.last.pack(anchor="w", pady=(4, 0))
 
         # Pointer ---------------------------------------------------------
-        pf = ttk.LabelFrame(tab_ptr, text="Pointer (Windows settings)", padding=10)
-        pf.pack(fill="x")
+        pf = ui.card(tab_ptr, "POINTER (WINDOWS SETTINGS)", pady=0)
+        pg = ttk.Frame(pf)
+        pg.pack(fill="x")
         cur = get_pointer_settings()
         self.speed = tk.IntVar(value=cur["speed"])
         self.precision = tk.BooleanVar(value=cur["precision"])
         self.scroll = tk.IntVar(value=cur["scroll"])
         self.dclick = tk.IntVar(value=cur["dclick"])
         self.swap = tk.BooleanVar(value=cur["swap"])
-        self._slider(pf, 0, "Pointer speed", self.speed, 1, 20, "")
-        self._slider(pf, 1, "Double-click speed", self.dclick, 200, 900, " ms")
-        ttk.Label(pf, text="Scroll lines per notch").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Spinbox(pf, from_=1, to=30, textvariable=self.scroll, width=5).grid(row=2, column=1, sticky="w")
-        ttk.Checkbutton(pf, text="Enhance pointer precision (acceleration)",
-                        variable=self.precision).grid(row=3, column=0, columnspan=3, sticky="w", pady=2)
-        ttk.Checkbutton(pf, text="Left-handed (swap left and right buttons)",
-                        variable=self.swap).grid(row=4, column=0, columnspan=3, sticky="w", pady=2)
+        self._slider(pg, 0, "Pointer speed", self.speed, 1, 20, "")
+        self._slider(pg, 1, "Double-click speed", self.dclick, 200, 900, " ms")
+        ttk.Label(pg, text="Scroll lines per notch").grid(row=2, column=0, sticky="w", pady=6)
+        ttk.Spinbox(pg, from_=1, to=30, textvariable=self.scroll, width=5).grid(row=2, column=1, sticky="w", padx=8)
+        pg.columnconfigure(1, weight=1)
+        ui.Toggle(pf, "Enhance pointer precision (acceleration)", self.precision).pack(anchor="w", pady=(8, 4))
+        ui.Toggle(pf, "Left-handed (swap left and right buttons)", self.swap).pack(anchor="w", pady=4)
         pb = ttk.Frame(pf)
-        pb.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        ttk.Button(pb, text="Apply", command=self._apply_pointer).pack(side="left")
+        pb.pack(anchor="w", pady=(10, 0))
+        ttk.Button(pb, text="Apply", style="Accent.TButton", command=self._apply_pointer).pack(side="left")
         ttk.Button(pb, text="Windows defaults", command=self._pointer_defaults).pack(side="left", padx=8)
-        pf.columnconfigure(1, weight=1)
 
         # Footer ----------------------------------------------------------
         ff = ttk.Frame(outer)
-        ff.pack(fill="x", pady=(12, 0))
+        ff.pack(fill="x", pady=(14, 0))
         self.startup = tk.BooleanVar(value=get_startup())
         if self.startup.get():          # keep the startup entry pointing at the current exe
             try:
                 set_startup(True)
             except OSError:
                 pass
-        ttk.Checkbutton(ff, text="Start with Windows (minimized)", variable=self.startup,
-                        command=self._apply_startup).pack(side="left")
+        ui.Toggle(ff, "Start with Windows (minimized)", self.startup, command=self._apply_startup).pack(side="left")
         ttk.Label(outer, text="\"On the mouse\" settings are saved in the mouse and work everywhere, even with "
                               "this app closed. Button remapping only works while this app is running.",
-                  wraplength=620, style="Muted.TLabel", justify="left").pack(fill="x", pady=(10, 0))
+                  wraplength=740, style="Muted.TLabel", justify="left").pack(fill="x", pady=(8, 0))
 
         for btn in self.rows:
             self._action_changed(btn, save=False)
@@ -860,6 +938,7 @@ class App:
         self.tray_q = queue.Queue()
         self.tray = Tray(lambda: self.tray_q.put("open"), lambda: self.tray_q.put("exit"))
         root.protocol("WM_DELETE_WINDOW", self._hide)
+        ui.dark_title_bar(root)
         if minimized:
             root.withdraw()
         self._poll()
@@ -867,8 +946,8 @@ class App:
 
     # helpers ---------------------------------------------------------------
     def _slider(self, parent, row, label, var, lo, hi, unit):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=4)
-        val = ttk.Label(parent, width=7)
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=6)
+        val = ttk.Label(parent, width=7, foreground=ui.MUTED)
         val.grid(row=row, column=2, sticky="e")
         def upd(*_):
             var.set(int(float(var.get())))
@@ -905,7 +984,7 @@ class App:
                 self._save()
         except ValueError as e:
             entry.configure(style="Bad.TEntry")
-            self.msg.config(text=f"{BUTTON_NAMES[btn]}: {e}")
+            self.msg.config(text=f"{BUTTON_NAMES[btn]}: {e}", foreground=ui.ERR)
         self._sync_preset(btn)
 
     def _apply_enabled(self, save=True):
@@ -919,18 +998,19 @@ class App:
         try:
             save_cfg(self.cfg)
         except OSError as e:
-            self.msg.config(text=f"Couldn't save settings: {e}")
+            self.msg.config(text=f"Couldn't save settings: {e}", foreground=ui.ERR)
 
     def _test(self, btn):
         act = self.remap.actions.get(btn)
         if act in (None, "default", "disabled"):
-            self.msg.config(text="That button is set to default/disabled, so there's nothing to test.")
+            self.msg.config(text="That button is set to default/disabled, so there's nothing to test.", foreground=ui.ERR)
             return
-        self.msg.config(text="Running the action in 3 seconds — click into the window you want to test it in.")
+        self.msg.config(text="Running the action in 3 seconds. Click into the window you want to test it in.",
+                        foreground=ui.MUTED)
         def go():
             time.sleep(3)
             run_steps(act)
-            self.root.after(0, lambda: self.msg.config(text="Test done."))
+            self.root.after(0, lambda: self.msg.config(text="Test done.", foreground=ui.OK))
         threading.Thread(target=go, daemon=True).start()
 
     def _apply_pointer(self):
@@ -941,13 +1021,12 @@ class App:
         except (ValueError, tk.TclError):
             s["scroll"] = 3
         set_pointer_settings(s)
-        self.msg.config(text="Pointer settings applied.", foreground="#1b5e20")
-        self.root.after(2500, lambda: self.msg.config(text="", foreground="#b00020"))
+        self.msg.config(text="Pointer settings applied.", foreground=ui.OK)
+        self.root.after(2500, lambda: self.msg.config(text="", foreground=ui.ERR))
 
     def _pointer_defaults(self):
         for k, v in WINDOWS_DEFAULTS.items():
-            getattr(self, {"speed": "speed", "precision": "precision", "scroll": "scroll",
-                           "dclick": "dclick", "swap": "swap"}[k]).set(v)
+            getattr(self, k).set(v)
         self._apply_pointer()
 
     def _apply_startup(self):
@@ -977,20 +1056,32 @@ class App:
             elif cmd == "exit":
                 self._quit()
                 return
-        if self.remap.last_button:
-            self.last.config(text=f"Last button pressed: {BUTTON_NAMES[self.remap.last_button]}")
+        visible = self.root.state() != "withdrawn"
+        if visible:
+            self.onboard.preview.set_pressed(self.remap.pressed_now())
+            if self.remap.last_button:
+                self.last.config(text=f"Last button pressed: {BUTTON_NAMES[self.remap.last_button]}")
         if self.remap.last_error:
-            self.msg.config(text=self.remap.last_error)
+            self.msg.config(text=self.remap.last_error, foreground=ui.ERR)
             self.remap.last_error = None
-        self.root.after(150, self._poll)
+        self.root.after(60 if visible else 400, self._poll)
 
     def _check_mouse(self):
         try:
             modes = mouse_connection()
         except Exception:
             modes = []
-        self.status.config(text=("M817 PRO connected: " + ", ".join(modes)) if modes
-                           else "M817 PRO not detected (other mice still get remapped)")
+        self.status.config(text=("Connected · " + ", ".join(modes)) if modes else "M817 PRO not detected")
+        self.status_dot.itemconfig("d", fill=ui.OK if modes else ui.ERR)
+        s = self.tray.state or getattr(self.tray, "last", None)
+        if s:
+            fresh = s is self.tray.state
+            self.batt.config(text=f"Battery {s['percent']}%{' · charging' if s['charging'] else ''}"
+                                  + ("" if fresh else f" (at {s['time']})"),
+                             foreground=(ui.OK if s["charging"] else ui.ERR if s["percent"] <= 20 else ui.TEXT)
+                             if fresh else ui.MUTED)
+        else:
+            self.batt.config(text="Battery —", foreground=ui.MUTED)
         self.root.after(3000, self._check_mouse)
 
     def _quit(self):

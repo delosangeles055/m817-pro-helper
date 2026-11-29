@@ -231,7 +231,8 @@ class Tray:
             last = getattr(self, "last", None)
             extra = f" - last reading {last['percent']}% at {last['time']}" if last else ""
             return f"M817 PRO: {self.error}{extra}"
-        return f"M817 PRO battery: {s['percent']}%{' (charging)' if s['charging'] else ''} - {s['link']}"
+        volts = f" · {s['mv'] / 1000:.2f} V" if s.get("mv") else ""
+        return f"M817 PRO: {s['percent']}%{' · charging' if s['charging'] else ''}{volts} · {s['link']}"
 
     def render(self):
         s = self.state
