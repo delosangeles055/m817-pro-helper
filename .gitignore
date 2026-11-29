@@ -1,0 +1,10 @@
+# Built by make_exe.py (copied from the local Python install)
+*.exe
+*.dll
+pyvenv.cfg
+
+# Personal mouse backups
+backup/
+
+__pycache__/
+*.pyc
