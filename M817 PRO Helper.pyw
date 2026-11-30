@@ -257,9 +257,12 @@ class Remapper:
         self._held = {}
         self._swallowed = set()
         self.down, self.down_at = set(), {}
+        self._down_lock = threading.Lock()   # down/down_at: written by the hook thread, read by Tk
         self._q = queue.Queue()
         self._tid = None
         self._hook_thread = None
+        self._hook_lock = threading.Lock()   # guards _want_hook and _tid
+        self._want_hook = False
         self._proc = HOOKPROC(self._hook)
         threading.Thread(target=self._worker, daemon=True).start()
 
@@ -274,34 +277,46 @@ class Remapper:
         return self._hook_thread is not None and self._hook_thread.is_alive()
 
     def set_hooked(self, on):
-        if on and not self.hooked:
-            self._tid = None
-            self._hook_thread = threading.Thread(target=self._loop, daemon=True)
-            self._hook_thread.start()
-        elif not on and self.hooked:
-            if self._tid:
+        with self._hook_lock:
+            if on == self._want_hook and (not on or self.hooked):
+                return
+            self._want_hook = on
+            if on and not self.hooked:
+                self._hook_thread = threading.Thread(target=self._loop, daemon=True)
+                self._hook_thread.start()
+            elif not on and self._tid:
+                # if _tid isn't set yet, _loop sees _want_hook is False and exits by itself
                 user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
-            self.down.clear()
+        if not on:
+            with self._down_lock:
+                self.down.clear()
 
     def _loop(self):
-        self._tid = kernel32.GetCurrentThreadId()
         hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
         if not hook:
             self.last_error = f"Could not install the mouse hook (error {ctypes.get_last_error()})"
             return
-        msg = wt.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            pass
-        user32.UnhookWindowsHookEx(hook)
+        # The thread has a message queue now, so a WM_QUIT posted from here on is never lost.
+        with self._hook_lock:
+            self._tid = kernel32.GetCurrentThreadId()
+            stay = self._want_hook
+        try:
+            msg = wt.MSG()
+            while stay and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        finally:
+            with self._hook_lock:
+                self._tid = None
+            user32.UnhookWindowsHookEx(hook)
 
     def pressed_now(self, linger=0.18):
         """Buttons held now, plus ones clicked in the last moment (so quick clicks still show)."""
         now = time.monotonic()
-        return set(self.down) | {b for b, t in list(self.down_at.items()) if now - t < linger}
+        with self._down_lock:
+            return set(self.down) | {b for b, t in self.down_at.items() if now - t < linger}
 
     def stop(self):
-        if self._tid:
-            user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+        self.set_hooked(False)
         self._q.put(None)
 
     def _hook(self, code, wparam, lparam):
@@ -317,10 +332,11 @@ class Remapper:
                         if name == "x":
                             name = {1: "back", 2: "forward"}.get((info.mouseData >> 16) & 0xFFFF)
                         if name:
-                            if is_down:
-                                self.down.add(name); self.down_at[name] = time.monotonic()
-                            else:
-                                self.down.discard(name)
+                            with self._down_lock:
+                                if is_down:
+                                    self.down.add(name); self.down_at[name] = time.monotonic()
+                                else:
+                                    self.down.discard(name)
                     btn = None
                     if wparam in (WM_MBUTTONDOWN, WM_MBUTTONUP):
                         btn, down = "middle", wparam == WM_MBUTTONDOWN
@@ -960,10 +976,13 @@ class App:
         for btn in self.rows:
             self._action_changed(btn, save=False)
         self._apply_enabled(save=False)
-        self.tray_q = queue.Queue()
-        self.tray = Tray(lambda: self.tray_q.put("open"), lambda: self.tray_q.put("exit"))
+        # The tray runs on its own thread; root.after() hands its clicks to the Tk thread.
+        self.tray = Tray(lambda: self._from_tray(self._show), lambda: self._from_tray(self._quit))
         root.protocol("WM_DELETE_WINDOW", self._hide)
         ui.dark_title_bar(root)
+        # The UI timers only run while the window is shown; <Map> restarts them.
+        self._poll_job = self._check_job = None
+        root.bind("<Map>", self._on_map, add="+")
         if minimized:
             root.withdraw()
         self._poll()
@@ -1073,27 +1092,45 @@ class App:
         self.root.lift()
         self.root.focus_force()
 
+    def _from_tray(self, fn):
+        try:
+            self.root.after(0, fn)
+        except (RuntimeError, tk.TclError):   # Tk not running (starting up or already closed)
+            pass
+
+    def _on_map(self, event):
+        if event.widget is not self.root:
+            return
+        if self._poll_job is None:
+            self._poll()
+        if self._check_job is None:
+            self._check_mouse()
+
+    def _visible(self):
+        try:
+            return self.root.state() == "normal"
+        except tk.TclError:
+            return False
+
     def _poll(self):
-        while not self.tray_q.empty():
-            cmd = self.tray_q.get_nowait()
-            if cmd == "open":
-                self._show()
-            elif cmd == "exit":
-                self._quit()
-                return
-        visible = self.root.state() == "normal"
+        self._poll_job = None
+        visible = self._visible()
         # live click preview only while this window is in front
         self.remap.set_hooked(self.remap.needed(visible and self.root.focus_displayof() is not None))
-        if visible:
-            self.onboard.preview.set_pressed(self.remap.pressed_now())
-            if self.remap.last_button:
-                self.last.config(text=f"Last button pressed: {BUTTON_NAMES[self.remap.last_button]}")
         if self.remap.last_error:
             self.msg.config(text=self.remap.last_error, foreground=ui.ERR)
             self.remap.last_error = None
-        self.root.after(60 if visible else 400, self._poll)
+        if not visible:
+            return                            # paused until the window is shown again
+        self.onboard.preview.set_pressed(self.remap.pressed_now())
+        if self.remap.last_button:
+            self.last.config(text=f"Last button pressed: {BUTTON_NAMES[self.remap.last_button]}")
+        self._poll_job = self.root.after(60, self._poll)
 
     def _check_mouse(self):
+        self._check_job = None
+        if not self._visible():
+            return                            # paused until the window is shown again
         try:
             modes = mouse_connection()
         except Exception:
@@ -1109,7 +1146,7 @@ class App:
                              if fresh else ui.MUTED)
         else:
             self.batt.config(text="Battery —", foreground=ui.MUTED)
-        self.root.after(3000, self._check_mouse)
+        self._check_job = self.root.after(3000, self._check_mouse)
 
     def _quit(self):
         self.tray.stop()

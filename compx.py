@@ -10,7 +10,7 @@ DPI encoding (fitted to this mouse; box lists 1000/2000/4000/8000/16000/24000):
   stages 5-6 store 0x28D / 0x38D  ->  16000 / 24000 (high range, formula unknown)
   So writable DPI: 50..10880 in the linear range, plus exactly 16000 and 24000.
 """
-import ctypes, ctypes.wintypes as wt, json, subprocess, threading, time
+import ctypes, ctypes.wintypes as wt, json, threading, time
 
 LOCK = threading.Lock()   # hold while using a Mouse so two threads don't mix replies
 
@@ -143,21 +143,73 @@ def _instances(refresh=False):
     return list(_cache)
 
 
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("InterfaceClassGuid", GUID), ("Flags", wt.DWORD),
+                ("Reserved", ctypes.c_size_t)]
+
+
+setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+hid.HidD_GetHidGuid.argtypes = (ctypes.POINTER(GUID),)
+hid.HidD_GetHidGuid.restype = None
+setupapi.SetupDiGetClassDevsW.argtypes = (ctypes.POINTER(GUID), wt.LPCWSTR, wt.HWND, wt.DWORD)
+setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+setupapi.SetupDiEnumDeviceInterfaces.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID), wt.DWORD,
+                                                 ctypes.POINTER(SP_DEVICE_INTERFACE_DATA))
+setupapi.SetupDiEnumDeviceInterfaces.restype = wt.BOOL
+setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = (ctypes.c_void_p, ctypes.POINTER(SP_DEVICE_INTERFACE_DATA),
+                                                      ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD),
+                                                      ctypes.c_void_p)
+setupapi.SetupDiGetDeviceInterfaceDetailW.restype = wt.BOOL
+setupapi.SetupDiDestroyDeviceInfoList.argtypes = (ctypes.c_void_p,)
+setupapi.SetupDiDestroyDeviceInfoList.restype = wt.BOOL
+DIGCF_PRESENT, DIGCF_DEVICEINTERFACE = 0x02, 0x10
+# SP_DEVICE_INTERFACE_DETAIL_DATA_W is a DWORD cbSize followed by the path. Windows checks cbSize
+# against the packed struct size: 8 on 64-bit Python, 6 on 32-bit.
+DETAIL_CBSIZE = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+
+
 def _enumerate():
-    ps = ("Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match '^HID\\\\VID_3554&PID_(%s)&' } "
-          "| ForEach-Object InstanceId" % "|".join(PIDS))
-    r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
-                       creationflags=0x08000000)
+    """Device paths of present M817 PRO HID interfaces, straight from SetupAPI (no PowerShell)."""
+    guid = GUID()
+    hid.HidD_GetHidGuid(ctypes.byref(guid))
+    info = setupapi.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+    if info in (None, INVALID):
+        return []
+    want = tuple(f"vid_3554&pid_{p.lower()}" for p in PIDS)
+    paths = []
+    try:
+        i = 0
+        while True:
+            ifd = SP_DEVICE_INTERFACE_DATA(cbSize=ctypes.sizeof(SP_DEVICE_INTERFACE_DATA))
+            if not setupapi.SetupDiEnumDeviceInterfaces(info, None, ctypes.byref(guid), i, ctypes.byref(ifd)):
+                break                                        # ERROR_NO_MORE_ITEMS
+            i += 1
+            need = wt.DWORD()
+            setupapi.SetupDiGetDeviceInterfaceDetailW(info, ctypes.byref(ifd), None, 0, ctypes.byref(need), None)
+            if need.value < 6:
+                continue
+            buf = ctypes.create_string_buffer(need.value + 2)
+            ctypes.cast(buf, ctypes.POINTER(wt.DWORD))[0] = DETAIL_CBSIZE
+            if not setupapi.SetupDiGetDeviceInterfaceDetailW(info, ctypes.byref(ifd), buf, need, None, None):
+                continue
+            path = ctypes.wstring_at(ctypes.addressof(buf) + 4)
+            if any(w in path.lower() for w in want):
+                paths.append(path)
+    finally:
+        setupapi.SetupDiDestroyDeviceInfoList(info)
     # prefer the cable (F511) when both are present
-    return sorted(r.stdout.split(), key=lambda i: "F511" not in i.upper())
+    return sorted(paths, key=lambda p: "pid_f511" not in p.lower())
 
 
 class Mouse:
     def __init__(self):
         self.h = None
         for refresh in (False, True):
-            for inst in _instances(refresh):
-                p = "\\\\?\\" + inst.replace("\\", "#") + "#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            for p in _instances(refresh):
                 h = k32.CreateFileW(p, 0xC0000000, 3, None, 3, 0x40000000, None)
                 if h in (None, INVALID):
                     continue
@@ -166,8 +218,8 @@ class Mouse:
                     hid.HidP_GetCaps(pp, ctypes.byref(caps))
                     hid.HidD_FreePreparsedData(pp)
                 if caps.UsagePage == 0xFF02 and caps.Usage == 2 and caps.OutputReportByteLength == 17:
-                    self.h, self.instance = h, inst
-                    self.link = "wired" if "F511" in inst.upper() else "2.4G receiver"
+                    self.h, self.path = h, p
+                    self.link = "wired" if "PID_F511" in p.upper() else "2.4G receiver"
                     break
                 k32.CloseHandle(h)
             if self.h:

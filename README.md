@@ -80,6 +80,7 @@ py -3 tests/test_encoding.py
 - **DPI:** values from 50 to 10880 work, plus exactly 16000 and 24000. The encoding of other values above 10880 isn't known yet.
 - **Lighting effects:** they're numbered 0–10, because their names aren't known yet.
 - **Bluetooth:** settings can't be changed over Bluetooth. Use the cable or the receiver.
+- **Windows button remapping and gaming:** remapping a button on the Buttons tab installs a low-level Windows mouse hook. The hook sees every mouse event, including movement, and runs Python code for it. With no buttons remapped, the hook only runs while the app window is in front, for the live preview. For high polling rates (4000 or 8000 Hz) in games, leave the buttons unmapped. The "On the mouse" settings don't use the hook.
 - **Other mice:** only tested on one M817 PRO. Other CompX mice may use a different settings layout. Make a backup first.
 
 **Use at your own risk.** This is unofficial software, not affiliated with Redragon or KLYAMOOR.

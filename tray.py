@@ -279,6 +279,9 @@ class Tray:
     # ---- battery polling
     def _poller(self):
         while not self._stopping:
+            # Clear before reading, so a refresh() that lands during the read triggers another one
+            # instead of being wiped out.
+            self._wake.clear()
             try:
                 with compx.LOCK:
                     m = compx.Mouse()
@@ -298,7 +301,6 @@ class Tray:
                 break
             u32.PostMessageW(self.hwnd, WM_REFRESHED, 0, 0)
             self._wake.wait(self.interval)
-            self._wake.clear()
 
     def refresh(self):
         self._wake.set()
