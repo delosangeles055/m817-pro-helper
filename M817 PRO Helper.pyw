@@ -226,6 +226,7 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
                 ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
 
 WH_MOUSE_LL = 14
+WM_MOUSEMOVE = 0x0200
 WM_MBUTTONDOWN, WM_MBUTTONUP = 0x0207, 0x0208
 WM_XBUTTONDOWN, WM_XBUTTONUP = 0x020B, 0x020C
 WM_QUIT = 0x0012
@@ -258,10 +259,29 @@ class Remapper:
         self.down, self.down_at = set(), {}
         self._q = queue.Queue()
         self._tid = None
+        self._hook_thread = None
         self._proc = HOOKPROC(self._hook)
         threading.Thread(target=self._worker, daemon=True).start()
-        self._hook_thread = threading.Thread(target=self._loop, daemon=True)
-        self._hook_thread.start()
+
+    # The hook runs Python for every mouse event (1000+ a second), which can make the
+    # cursor stutter, so it is only installed while something actually needs it.
+    def needed(self, preview):
+        remapped = self.enabled and any(a != "default" for a in self.actions.values())
+        return preview or remapped or bool(self._swallowed)
+
+    @property
+    def hooked(self):
+        return self._hook_thread is not None and self._hook_thread.is_alive()
+
+    def set_hooked(self, on):
+        if on and not self.hooked:
+            self._tid = None
+            self._hook_thread = threading.Thread(target=self._loop, daemon=True)
+            self._hook_thread.start()
+        elif not on and self.hooked:
+            if self._tid:
+                user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+            self.down.clear()
 
     def _loop(self):
         self._tid = kernel32.GetCurrentThreadId()
@@ -285,6 +305,8 @@ class Remapper:
         self._q.put(None)
 
     def _hook(self, code, wparam, lparam):
+        if wparam == WM_MOUSEMOVE:  # by far the most common event: pass it on at once
+            return user32.CallNextHookEx(None, code, wparam, lparam)
         try:
             if code == 0:
                 info = MSLLHOOKSTRUCT.from_address(lparam)
@@ -618,7 +640,8 @@ class OnboardTab:
         self.bright = tk.IntVar()
         self.lspeed = tk.IntVar()
         self.light_color = "#000000"
-        self.adv_btn = ttk.Button(parent, text="▸  Advanced: lighting", style="Link.TButton", command=self.toggle_adv)
+        self.adv_btn = ttk.Button(parent, text="▸  Advanced: lighting", style="Link.TButton", command=self.toggle_adv,
+                                  takefocus=False)
         self.adv_btn.pack(anchor="w", pady=(8, 0))
         self.adv_holder = ttk.Frame(parent)
         self.adv_holder.pack(fill="x")
@@ -643,6 +666,8 @@ class OnboardTab:
         if self.adv:
             self.adv.master.destroy()
             self.adv = None
+            # An emptied Tk frame keeps its old size; shrink it so the gap closes.
+            self.adv_holder.config(height=1)
             self.adv_btn.config(text="▸  Advanced: lighting")
             return
         self.adv_btn.config(text="▾  Advanced: lighting")
@@ -1056,7 +1081,9 @@ class App:
             elif cmd == "exit":
                 self._quit()
                 return
-        visible = self.root.state() != "withdrawn"
+        visible = self.root.state() == "normal"
+        # live click preview only while this window is in front
+        self.remap.set_hooked(self.remap.needed(visible and self.root.focus_displayof() is not None))
         if visible:
             self.onboard.preview.set_pressed(self.remap.pressed_now())
             if self.remap.last_button:

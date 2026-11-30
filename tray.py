@@ -145,7 +145,7 @@ def make_icon(text, text_rgb, level, bar_rgb):
 
 
 class Tray:
-    def __init__(self, on_open, on_exit, interval=60):
+    def __init__(self, on_open, on_exit, interval=300):  # 5 min: each check talks to the mouse
         self.on_open, self.on_exit, self.interval = on_open, on_exit, interval
         self.state, self.error = None, "Checking…"
         self.hwnd = self.hicon = None
